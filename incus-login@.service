@@ -1,0 +1,16 @@
+[Unit]
+Description=SSH session for one Incus connection
+After=incus.socket incus.service
+CollectMode=inactive-or-failed
+
+[Service]
+DynamicUser=yes
+User=incus-gate
+SupplementaryGroups=incus-admin
+LoadCredential=hostkey:/etc/incus-login/host_ed25519
+ExecStart=/usr/local/libexec/incus-login %d/hostkey
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX

@@ -1,0 +1,91 @@
+# incus-login
+
+连接 `ssh -p 2222 alice@host` 时，systemd 把已建立的 TCP 连接交给一个 Go 进程。它在宿主完成 SSH 公钥验证，通过本机 Incus API 以容器内的 alice 身份执行会话，断开即退出。宿主无需 alice 账号、映射表、sudo 或 incus CLI。无需额外的常驻登录服务。宿主的管理 SSH 继续使用原端口。
+
+## 先确认授权范围
+
+固定使用 Incus 的 `default` 项目。SSH 登录名、Incus 实例名和容器内用户名必须完全相同。容器内的 /etc/hostname 不参与匹配。该项目内所有满足条件的运行中容器都会自动开放这一登录方式。若 default 混有其他业务容器，建议先把 main.go 的 UseProject 参数改成专用项目名，重新编译一次。
+
+能修改该用户 authorized_keys 的人，包括容器管理员，都能为该容器增加登录权限。撤销公钥对新连接生效，已有会话需另行结束。不要在多个容器里复用包含个人公钥的镜像。
+
+**仅在可信内网或 VPN 内使用。** SSH 进程在认证前就有权访问 Incus 管理套接字。incus-admin 具有完整的宿主管理能力。固定项目名只限制程序的正常行为，不能约束已被攻陷的进程。请限制入口来源，勿直接暴露到公网。
+
+## 从源码构建
+
+在 Linux 上使用 Go 1.26.10 或更高版本，以普通用户身份运行以下命令。
+
+```sh
+git clone https://github.com/gaoyifan/incus-login.git
+cd incus-login
+go test ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/incus-login .
+```
+
+## 宿主一次性安装
+
+适用于 Linux、现代 systemd 和本机 Incus。需要 incus-admin 组、本机管理套接字、实例文件 SFTP 接口、volatile.uuid 和支持 UID/GID/Cwd 的 exec 接口。程序通过 systemd 的 DynamicUser 使用临时服务身份 incus-gate，请确认宿主没有冲突的同名静态账号。
+
+以下命令在仓库根目录中以宿主管理员身份执行。入口只用一把持久主机密钥，升级时保留它。此密钥向客户端证明入口身份，无需给任何容器分发私钥。
+
+```sh
+install -D -o root -g root -m 0755 build/incus-login /usr/local/libexec/incus-login
+install -d -o root -g root -m 0700 /etc/incus-login
+key=/etc/incus-login/host_ed25519
+test -e "$key" || ssh-keygen -q -t ed25519 -N '' -f "$key"
+ssh-keygen -lf "$key.pub"
+install -o root -g root -m 0644 incus-login.socket incus-login@.service /etc/systemd/system/
+systemd-analyze verify /etc/systemd/system/incus-login.socket /etc/systemd/system/incus-login@.service
+systemctl daemon-reload
+systemctl enable --now incus-login.socket
+```
+
+默认只监听 127.0.0.1:2222，先在宿主本地验证。开放内网时把 /etc/systemd/system/incus-login.socket 中的 ListenStream 改成宿主内网 IP 和空闲端口，例如 `ListenStream=10.0.0.5:2222`，限制防火墙来源后执行下面的命令。
+
+```sh
+systemctl daemon-reload
+systemctl restart incus-login.socket
+systemctl status incus-login.socket
+```
+
+只启用 socket。Accept=yes 会按连接启动 incus-login@.service 实例。默认上限为 64 个并发连接，每个源 IP 最多 8 个，认证及请求启动会话限时 30 秒。通过 `journalctl -u 'incus-login@*.service' -e` 查看日志。
+
+请为管理 SSH 和容器入口选用不同的监听地址或端口。
+
+## 新增 alice
+
+1. 准备运行中的 alice 容器，在容器里创建本地普通账号 alice，配置可用的登录 shell 和家目录。
+2. 在容器内以 alice 身份将客户端公钥放到自己的 ~/.ssh/authorized_keys，一行一个普通公钥。若已有文件，追加即可。推荐 ~/.ssh 权限为 700，authorized_keys 为 600。
+3. 在客户端核对入口主机密钥指纹，然后运行以下命令。把 host 换成宿主内网地址，本地测试使用 127.0.0.1。
+
+```sh
+ssh -p 2222 alice@host 'id && pwd && hostname'
+ssh -p 2222 alice@host
+ssh -p 2222 alice@host 'exit 42'
+echo $?
+```
+
+新增、换钥、撤销均无需修改宿主配置或重载服务。普通登录无需容器联网或运行 sshd。若客户端要使用 SFTP，容器内另需 /usr/lib/openssh/sftp-server，可用 `sftp -P 2222 alice@host` 验证。此子系统以 alice 的 UID/GID 启动，客户端无法直接使用管理侧文件接口。
+
+## 有意保留的限制
+
+- 登录名以小写字母开头，只含小写字母、数字和短横线，末尾不能是短横线，最长 63 字符。拒绝 root、虚拟机和停止的容器。认证后执行前再次检查实例 UUID。这两个 API 调用不具备原子性，管理侧请避免在会话期间回收重建同名实例。
+- 从容器 /etc/passwd 读取唯一同名账号的 UID、主 GID、家目录和 shell。拒绝 UID 或 GID 为 0、nologin 和 false。使用主组，不加载附加组，不执行 PAM 或检查密码锁定和过期策略。仅支持本地文件账号。
+- 通过 Incus 文件接口读取 /etc/passwd 和家目录下的 .ssh/authorized_keys。每个文件上限 1 MiB。文件及各级目录必须由 root 或相应用户拥有，不能是符号链接，组和其他人不能有写权限。/etc/passwd 及上级目录必须由 root 拥有。
+- 只接受普通公钥和可选的尾部注释。带 command=、from=、restrict 等选项的整行都会跳过。无密码、SSH 证书或转发支持。每条连接允许一个会话，支持 PTY、窗口调整、远程命令和 SFTP。
+
+## 运行测试
+
+```sh
+go test -race ./...
+go vet ./...
+go mod verify
+```
+
+可选的回环测试使用真实 OpenSSH 客户端，模拟 Incus API 和容器文件。测试需要 Linux、Python 3.11 或更高版本、aiohttp、OpenSSH 客户端工具及 /usr/lib/openssh/sftp-server。用普通账号在没有本地 alice 账号的环境中运行。第二条命令还需要 systemd-socket-activate。
+
+```sh
+python3 -B qa/loopback.py
+QA_SYSTEMD=1 QA_COUNT=524288 python3 -B qa/loopback.py
+```
+
+测试覆盖按连接启动、公钥认证、同名实例替换、交互终端、远程命令、标准流、退出码及 SFTP。部署前还需要在真实 Incus 宿主上验证 systemd 单元和容器登录流程。

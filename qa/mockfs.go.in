@@ -1,0 +1,69 @@
+package main
+
+import (
+	"github.com/pkg/sftp"
+	"net"
+	"os"
+	"syscall"
+)
+
+// InMemHandler defaults to UID 65534. Model root-owned guest files instead.
+type listing struct{ sftp.FileLister }
+type records struct{ sftp.ListerAt }
+type entry struct{ os.FileInfo }
+
+func (entry) Sys() any { return &syscall.Stat_t{} }
+func (l listing) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	list, err := l.FileLister.Filelist(r)
+	if err != nil {
+		return nil, err
+	}
+	return records{list}, nil
+}
+func (a records) ListAt(dest []os.FileInfo, off int64) (int, error) {
+	n, err := a.ListerAt.ListAt(dest, off)
+	for i := 0; i < n; i++ {
+		dest[i] = entry{dest[i]}
+	}
+	return n, err
+}
+
+func testFS(name string) (*sftp.Client, error) {
+	if name != "alice" {
+		return nil, os.ErrNotExist
+	}
+	server, client := net.Pipe()
+	handlers := sftp.InMemHandler()
+	handlers.FileList = listing{handlers.FileList}
+	fs := sftp.NewRequestServer(server, handlers)
+	go func() { defer fs.Close(); _ = fs.Serve() }()
+	c, err := sftp.NewClientPipe(client, client)
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{"/etc", "/home/alice/.ssh"} {
+		if err = c.MkdirAll(dir); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
+	for src, dest := range map[string]string{"passwd": "/etc/passwd", "authorized_keys": "/home/alice/.ssh/authorized_keys"} {
+		b, err := os.ReadFile(src)
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
+		f, err := c.Create(dest)
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
+		_, err = f.Write(b)
+		f.Close()
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
+	return c, nil
+}
