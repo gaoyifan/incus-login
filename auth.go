@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,7 @@ var denied = errors.New("access denied")
 type account struct {
 	name, home, shell, uuid string
 	uid, gid                uint32
+	groups                  []uint32
 	keys                    []byte
 }
 
@@ -30,20 +32,27 @@ func ownerOK(info os.FileInfo, uid uint32) bool {
 	return ok && (st.UID == 0 || st.UID == uid) && info.Mode().Perm()&0022 == 0
 }
 
-// This is the Incus file API, never the SSH client's SFTP subsystem.
-func readFile(fs *sftp.Client, file string, uid uint32) ([]byte, error) {
-	const limit = 1 << 20
+func checkPath(fs *sftp.Client, file string, uid uint32) error {
 	for p := file; ; p = path.Dir(p) {
 		fi, err := fs.Lstat(p)
 		if err != nil || !ownerOK(fi, uid) {
-			return nil, denied
+			return denied
 		}
 		if (p == file && !fi.Mode().IsRegular()) || (p != file && !fi.IsDir()) {
-			return nil, denied
+			return denied
 		}
 		if p == "/" {
 			break
 		}
+	}
+	return nil
+}
+
+// This is the Incus file API, never the SSH client's SFTP subsystem.
+func readFile(fs *sftp.Client, file string, uid uint32) ([]byte, error) {
+	const limit = 1 << 20
+	if err := checkPath(fs, file, uid); err != nil {
+		return nil, err
 	}
 	f, err := fs.Open(file)
 	if err != nil {
@@ -87,6 +96,30 @@ func parseAccount(name string, passwd []byte) (*account, error) {
 	return a, nil
 }
 
+// Keep group membership tied to the authenticated name, even for shared UIDs.
+func (a *account) supplementaryGroups(group []byte) ([]uint32, error) {
+	seen := map[uint32]bool{a.gid: true}
+	var ids []uint32
+	for line := range strings.SplitSeq(string(group), "\n") {
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		f := strings.SplitN(line, ":", 4)
+		if len(f) != 4 || !slices.Contains(strings.Split(f[3], ","), a.name) {
+			continue
+		}
+		gid, err := strconv.ParseUint(f[2], 10, 32)
+		if err != nil || gid == 0 || gid == 0xffffffff {
+			return nil, denied
+		}
+		if !seen[uint32(gid)] {
+			seen[uint32(gid)] = true
+			ids = append(ids, uint32(gid))
+		}
+	}
+	return ids, nil
+}
+
 func containerID(d incus.InstanceServer, name string) string {
 	box, _, err := d.GetInstance(name)
 	if err != nil || box.Name != name || box.Type != "container" || box.StatusCode != api.Running {
@@ -115,6 +148,19 @@ func lookup(d incus.InstanceServer, name string) (*account, error) {
 	a, err := parseAccount(name, passwd)
 	if err != nil {
 		return nil, err
+	}
+	group, err := readFile(fs, "/etc/group", 0)
+	if err != nil {
+		return nil, err
+	}
+	a.groups, err = a.supplementaryGroups(group)
+	if err != nil {
+		return nil, err
+	}
+	if len(a.groups) > 0 {
+		if err := checkPath(fs, setpriv, 0); err != nil {
+			return nil, err
+		}
 	}
 	a.uuid = uuid
 	a.keys, err = readFile(fs, path.Join(a.home, ".ssh", "authorized_keys"), a.uid)

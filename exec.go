@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -12,15 +14,35 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-func execute(ctx context.Context, d incus.InstanceServer, a *account, ch ssh.Channel, command []string, t pty, resize <-chan [2]uint32) (int, error) {
+const setpriv = "/usr/bin/setpriv"
+
+func (a *account) execRequest(command []string, t pty) api.InstanceExecPost {
 	req := api.InstanceExecPost{
 		Command: command, WaitForWS: true, User: a.uid, Group: a.gid, Cwd: a.home,
 		Interactive: t.Term != "", Width: int(t.Width), Height: int(t.Height),
 		Environment: map[string]string{"HOME": a.home, "SHELL": a.shell, "USER": a.name, "LOGNAME": a.name},
 	}
+	if len(a.groups) > 0 {
+		// Incus accepts one GID. Only the fixed guest launcher starts as UID 0.
+		groups := make([]string, len(a.groups))
+		for i, gid := range a.groups {
+			groups[i] = fmt.Sprintf("+%d", gid)
+		}
+		req.User = 0
+		req.Command = append([]string{
+			setpriv, "--reuid", fmt.Sprintf("+%d", a.uid),
+			"--regid", fmt.Sprintf("+%d", a.gid),
+			"--groups", strings.Join(groups, ","), "--",
+		}, command...)
+	}
 	if req.Interactive {
 		req.Environment["TERM"] = t.Term
 	}
+	return req
+}
+
+func execute(ctx context.Context, d incus.InstanceServer, a *account, ch ssh.Channel, command []string, t pty, resize <-chan [2]uint32) (int, error) {
+	req := a.execRequest(command, t)
 	args := &incus.InstanceExecArgs{Stdin: ch, Stdout: ch, Stderr: ch.Stderr(), DataDone: make(chan bool)}
 	args.Control = func(ws *websocket.Conn) {
 		defer ws.Close()

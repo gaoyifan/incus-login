@@ -55,7 +55,8 @@ systemctl status incus-login.socket
 
 1. 准备运行中的 alice 容器，在容器里创建本地普通账号 alice，配置可用的登录 shell 和家目录。
 2. 在容器内以 alice 身份将客户端公钥放到自己的 ~/.ssh/authorized_keys，一行一个普通公钥。若已有文件，追加即可。推荐 ~/.ssh 权限为 700，authorized_keys 为 600。
-3. 在客户端核对入口主机密钥指纹，然后运行以下命令。把 host 换成宿主内网地址，本地测试使用 127.0.0.1。
+3. 如果 alice 有附加组，确认容器内已安装 util-linux 的 `/usr/bin/setpriv`。该程序及其上级目录必须属于 root，不能是符号链接，组和其他人不能有写权限。
+4. 在客户端核对入口主机密钥指纹，然后运行以下命令。把 host 换成宿主内网地址，本地测试使用 127.0.0.1。
 
 ```sh
 ssh -p 2222 alice@host 'id && pwd && hostname'
@@ -69,8 +70,10 @@ echo $?
 ## 有意保留的限制
 
 - 登录名以小写字母开头，只含小写字母、数字和短横线，末尾不能是短横线，最长 63 字符。拒绝 root、虚拟机和停止的容器。认证后执行前再次检查实例 UUID。这两个 API 调用不具备原子性，管理侧请避免在会话期间回收重建同名实例。
-- 从容器 /etc/passwd 读取唯一同名账号的 UID、主 GID、家目录和 shell。拒绝 UID 或 GID 为 0、nologin 和 false。使用主组，不加载附加组，不执行 PAM 或检查密码锁定和过期策略。仅支持本地文件账号。
-- 通过 Incus 文件接口读取 /etc/passwd 和家目录下的 .ssh/authorized_keys。每个文件上限 1 MiB。文件及各级目录必须由 root 或相应用户拥有，不能是符号链接，组和其他人不能有写权限。/etc/passwd 及上级目录必须由 root 拥有。
+- 从容器内的 `/etc/passwd` 读取唯一同名账号的 UID、主 GID、家目录和 shell。拒绝 UID 或主 GID 为 0 的账号，以及 shell 为 `nologin` 或 `false` 的账号。只支持本地文件账号，不执行 PAM 或检查密码锁定和过期策略。
+- 按用户名从 `/etc/group` 读取附加组，拒绝附加 GID 0。组成员变更在下次连接时生效。
+- 无附加组时，Incus 直接以用户 UID 和主 GID 启动会话。有附加组时，Incus 以容器 UID 0 启动固定的 `/usr/bin/setpriv`，由它设置 UID、主组和附加组后再执行 shell、远程命令或 SFTP。容器必须允许设置附加组，并且必须信任容器内的系统程序。缺少启动程序或切换身份失败时不会降级执行。
+- 通过 Incus 文件接口读取 `/etc/passwd`、`/etc/group` 和 `~/.ssh/authorized_keys`，每个文件上限 1 MiB。文件及各级目录必须属于 root，公钥文件及其上级目录也可属于该用户。路径中不能有符号链接，组和其他人不能有写权限。
 - 只接受普通公钥和可选的尾部注释。带 command=、from=、restrict 等选项的整行都会跳过。无密码、SSH 证书或转发支持。每条连接允许一个会话，支持 PTY、窗口调整、远程命令和 SFTP。
 
 ## 运行测试

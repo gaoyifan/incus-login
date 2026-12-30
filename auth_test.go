@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -62,5 +63,44 @@ func TestKeys(t *testing.T) {
 		if a.permits(key) {
 			t.Errorf("accepted %q", prefix)
 		}
+	}
+}
+
+func TestSupplementaryGroups(t *testing.T) {
+	a := account{name: "alice", gid: 2345}
+	group := []byte(`# comment
+primary:x:2345:alice
+video:x:44:bob,alice
+render:x:107:alice,bob
+video2:x:44:alice
+other:x:108:alice2
+`)
+	groups, err := a.supplementaryGroups(group)
+	if err != nil || !slices.Equal(groups, []uint32{44, 107}) {
+		t.Fatalf("groups=%v err=%v", groups, err)
+	}
+	for _, bad := range []string{"0", "4294967295", "4294967296", "-1", "", "44,45"} {
+		if _, err := a.supplementaryGroups([]byte("bad:x:" + bad + ":alice\n")); err == nil {
+			t.Errorf("accepted GID %q", bad)
+		}
+	}
+	if groups, err := a.supplementaryGroups([]byte("video:x:44:bob\n")); err != nil || len(groups) != 0 {
+		t.Fatalf("unexpected groups=%v err=%v", groups, err)
+	}
+}
+
+func TestExecIdentity(t *testing.T) {
+	a := account{name: "alice", uid: 1234, gid: 2345, home: "/home/alice"}
+	command := []string{"/bin/bash", "-c", "echo 'one two' $USER"}
+	req := a.execRequest(command, pty{})
+	if req.User != a.uid || req.Group != a.gid || !slices.Equal(req.Command, command) {
+		t.Fatalf("unexpected direct exec: %+v", req)
+	}
+
+	a.groups = []uint32{44, 107}
+	req = a.execRequest(command, pty{})
+	want := []string{"/usr/bin/setpriv", "--reuid", "+1234", "--regid", "+2345", "--groups", "+44,+107", "--"}
+	if req.User != 0 || req.Group != a.gid || !slices.Equal(req.Command, append(want, command...)) {
+		t.Fatalf("unexpected group setup: %+v", req)
 	}
 }
