@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	incus "github.com/lxc/incus/v7/client"
@@ -122,6 +124,30 @@ type pty struct {
 	Modes                           string
 }
 
+func writeMOTD(w io.Writer, request, term, path string) error {
+	if request != "shell" || term == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		// Older installs keep the host key in a root-only directory.
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission) {
+			log.Print(err)
+		}
+		return nil
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	// This output bypasses the guest PTY's newline translation.
+	msg := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if !strings.HasSuffix(msg, "\n") {
+		msg += "\n"
+	}
+	_, err = io.WriteString(w, strings.ReplaceAll(msg, "\n", "\r\n"))
+	return err
+}
+
 func session(d incus.InstanceServer, a *account, ch ssh.Channel, requests <-chan *ssh.Request, timer *time.Timer) error {
 	var t pty
 	for r := range requests {
@@ -158,6 +184,9 @@ func session(d incus.InstanceServer, a *account, ch ssh.Channel, requests <-chan
 			return denied
 		}
 		if err := r.Reply(true, nil); err != nil {
+			return err
+		}
+		if err := writeMOTD(ch, r.Type, t.Term, "/etc/incus-login/motd"); err != nil {
 			return err
 		}
 		timer.Stop()

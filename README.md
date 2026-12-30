@@ -51,6 +51,20 @@ systemctl status incus-login.socket
 
 请为管理 SSH 和容器入口选用不同的监听地址或端口。
 
+## 统一登录提示（可选）
+
+在宿主创建 `/etc/incus-login/motd`，所有容器共用一份纯文本提示。每次交互式登录都会重新读取，修改后无需重启服务或容器。仅当客户端请求了 PTY 并启动 shell 时，提示才会在认证成功后、容器 shell 启动前显示。远程命令（包括 `ssh -t alice@host command`）、无 PTY 会话、SFTP 和端口转发均不会收到提示。
+
+按上面的步骤安装后，目录默认仅 root 可访问。启用提示时先确保主机私钥仅 root 可读，再允许服务用户穿过目录读取提示文件。
+
+```sh
+chmod 0600 /etc/incus-login/host_ed25519
+chmod 0711 /etc/incus-login
+install -o root -g root -m 0644 motd.txt /etc/incus-login/motd
+```
+
+文件不存在、为空或服务用户无法读取时，登录照常进行。提示直接写入用户终端，请仅使用可信管理员维护的内容。
+
 ## 新增 alice
 
 1. 准备运行中的 alice 容器，在容器里创建本地普通账号 alice，配置可用的登录 shell 和家目录。
