@@ -74,26 +74,44 @@ func run() error {
 	}
 	log.Printf("login user=%s remote=%s key=%s", a.name, c.RemoteAddr(), conn.Permissions.Extensions["key"])
 	go ssh.DiscardRequests(global)
+	return serveChannels(d, a, chans, timer)
+}
+
+// Remote-SSH opens forwarded channels while the bootstrap session is running.
+func serveChannels(d incus.InstanceServer, a *account, chans <-chan ssh.NewChannel, timer *time.Timer) error {
+	var sessionStarted bool
+	forwards := make(chan struct{}, maxForwards)
 	for incoming := range chans {
-		if incoming.ChannelType() != "session" {
-			incoming.Reject(ssh.Prohibited, "session only")
-			continue
-		}
-		ch, requests, err := incoming.Accept()
-		if err != nil {
-			return err
-		}
-		go func() {
-			for extra := range chans {
-				extra.Reject(ssh.Prohibited, "one session per connection")
+		switch incoming.ChannelType() {
+		case "session":
+			if sessionStarted {
+				incoming.Reject(ssh.Prohibited, "one session per connection")
+				continue
 			}
-		}()
-		err = session(d, a, ch, requests, timer)
-		// Let the client drain stdout and acknowledge channel close before TCP teardown.
-		c.SetDeadline(time.Now().Add(3 * time.Second))
-		ch.Close()
-		conn.Wait()
-		return err
+			ch, requests, err := incoming.Accept()
+			if err != nil {
+				return err
+			}
+			sessionStarted = true
+			go func() {
+				defer ch.Close()
+				if err := session(d, a, ch, requests, timer); err != nil {
+					log.Print(err)
+				}
+			}()
+		case "direct-tcpip":
+			select {
+			case forwards <- struct{}{}:
+				go func() {
+					defer func() { <-forwards }()
+					forward(d, a, incoming, timer)
+				}()
+			default:
+				incoming.Reject(ssh.ResourceShortage, "too many forwarded connections")
+			}
+		default:
+			incoming.Reject(ssh.Prohibited, "unsupported channel")
+		}
 	}
 	return nil
 }
