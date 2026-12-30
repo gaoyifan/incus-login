@@ -1,8 +1,6 @@
 /incus-login
 /bin/
 /build/
-/qa/tmp*/
-/qa/__pycache__/
 /host_ed25519*
 *.pem
 *.key

@@ -80,12 +80,3 @@ go test -race ./...
 go vet ./...
 go mod verify
 ```
-
-可选的回环测试使用真实 OpenSSH 客户端，模拟 Incus API 和容器文件。测试需要 Linux、Python 3.11 或更高版本、aiohttp、OpenSSH 客户端工具及 /usr/lib/openssh/sftp-server。用普通账号在没有本地 alice 账号的环境中运行。第二条命令还需要 systemd-socket-activate。
-
-```sh
-python3 -B qa/loopback.py
-QA_SYSTEMD=1 QA_COUNT=524288 python3 -B qa/loopback.py
-```
-
-测试覆盖按连接启动、公钥认证、同名实例替换、交互终端、远程命令、标准流、退出码及 SFTP。部署前还需要在真实 Incus 宿主上验证 systemd 单元和容器登录流程。
